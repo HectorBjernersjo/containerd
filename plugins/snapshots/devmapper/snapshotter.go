@@ -94,12 +94,62 @@ func NewSnapshotter(ctx context.Context, config *Config) (*Snapshotter, error) {
 
 	cleanupFn = append(cleanupFn, poolDevice.Close)
 
-	return &Snapshotter{
+	s := &Snapshotter{
 		store:     store,
 		config:    config,
 		pool:      poolDevice,
 		cleanupFn: cleanupFn,
-	}, nil
+	}
+
+	if err := s.removeOrphanedDevices(ctx); err != nil {
+		return nil, errors.Join(err, s.Close())
+	}
+
+	return s, nil
+}
+
+// removeOrphanedDevices removes thin devices no snapshot owns.
+//
+// createSnapshot records the new device in the pool's metadata before the
+// snapshot that owns it is committed to the metastore. If containerd stops
+// between the two, the device stays behind while the metastore hands the same
+// snapshot ID out again, and every later snapshot with that ID fails with
+// "device ... is already there". ensureDeviceStates does not catch this: the
+// device's own state is consistent, only its owner is missing.
+func (s *Snapshotter) removeOrphanedDevices(ctx context.Context) error {
+	var owned map[string]string
+	if err := s.store.WithTransaction(ctx, false, func(ctx context.Context) (err error) {
+		owned, err = storage.IDMap(ctx)
+		if errdefs.IsNotFound(err) {
+			// The metastore has no buckets before its first snapshot.
+			return nil
+		}
+		return err
+	}); err != nil {
+		return fmt.Errorf("failed to read snapshot IDs: %w", err)
+	}
+
+	prefix := s.getDeviceName("")
+	var orphans []string
+	if err := s.pool.WalkDevices(ctx, func(info *DeviceInfo) error {
+		if id, ok := strings.CutPrefix(info.Name, prefix); ok {
+			if _, found := owned[id]; !found {
+				orphans = append(orphans, info.Name)
+			}
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("failed to list devices: %w", err)
+	}
+
+	var result []error
+	for _, name := range orphans {
+		log.G(ctx).WithField("device", name).Warn("removing devmapper device that no snapshot owns")
+		if err := s.pool.RemoveDevice(ctx, name); err != nil {
+			result = append(result, err)
+		}
+	}
+	return errors.Join(result...)
 }
 
 // Stat returns the info for an active or committed snapshot from store

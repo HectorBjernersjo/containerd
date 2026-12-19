@@ -243,3 +243,34 @@ func TestMountsCommittedSnapshotReturnsError(t *testing.T) {
 		t.Fatalf("expected a failed precondition error for a committed snapshot, got err=%v mounts=%+v", err, mounts)
 	}
 }
+
+func TestRemoveOrphanedDevices(t *testing.T) {
+	testutil.RequiresRoot(t)
+
+	ctx := namespaces.WithNamespace(context.Background(), "testsuite")
+	config := &Config{
+		RootPath:      t.TempDir(),
+		PoolName:      fmt.Sprintf("containerd-snapshotter-orphan-pool-%d", time.Now().Nanosecond()),
+		BaseImageSize: "16Mb",
+	}
+	snapshotter, closer, err := createSnapshotter(ctx, t, config)
+	assert.NoError(t, err)
+	defer closer()
+	s := snapshotter.(*Snapshotter)
+
+	// What a containerd stopped between the pool metadata write and the
+	// metastore commit leaves: a device for the next snapshot ID, owned by
+	// no snapshot.
+	orphan := s.getDeviceName("1")
+	assert.NoError(t, s.pool.CreateThinDevice(ctx, orphan, s.config.BaseImageSizeBytes))
+
+	_, err = s.Prepare(ctx, "blocked", "")
+	assert.ErrorIs(t, err, ErrAlreadyExists)
+
+	assert.NoError(t, s.removeOrphanedDevices(ctx))
+	_, err = s.pool.metadata.GetDevice(ctx, orphan)
+	assert.ErrorIs(t, err, ErrNotFound)
+
+	_, err = s.Prepare(ctx, "prepared", "")
+	assert.NoError(t, err)
+}
